@@ -3,34 +3,46 @@ const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
-const Groq = require("groq-sdk");
-
 // Validate essential environment configuration on startup
-if (!process.env.GROQ_API_KEY) {
+const SARVAM_API_KEY = process.env.SARVAM_API_KEY?.trim();
+if (!SARVAM_API_KEY) {
   console.error(
-    "FATAL ERROR: GROQ_API_KEY environment variable is not defined.",
+    "FATAL ERROR: SARVAM_API_KEY environment variable is not defined.",
   );
   process.exit(1);
+}
+
+/**
+ * Parses a positive integer environment value with a safe fallback.
+ */
+function parsePositiveInt(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 // Environment Constants
 const PORT = process.env.PORT || 8081;
 const IS_PROD = process.env.NODE_ENV === "production";
-const DEFAULT_MODEL = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
+const SARVAM_API_URL =
+  process.env.SARVAM_API_URL?.trim() ||
+  "https://api.sarvam.ai/v2/chat/completions";
+const DEFAULT_MODEL = process.env.SARVAM_MODEL?.trim() || "glm5.3";
+const ALLOWED_REASONING_EFFORTS = new Set(["low", "high", "max"]);
+const configuredReasoningEffort = process.env.SARVAM_REASONING_EFFORT?.trim();
+const DEFAULT_REASONING_EFFORT = ALLOWED_REASONING_EFFORTS.has(
+  configuredReasoningEffort,
+)
+  ? configuredReasoningEffort
+  : "low";
+const DEFAULT_MAX_TOKENS = parsePositiveInt(
+  process.env.SARVAM_MAX_TOKENS,
+  4096,
+);
 const MAX_INPUT_CHARS = 6000;
 const MAX_LESSON_CHARS = 50000;
 
-// Supported Groq models allowlist
-const ALLOWED_MODELS = new Set([
-  "llama-3.3-70b-versatile",
-  "llama-3.1-8b-instant",
-  "llama-3.1-70b-versatile",
-  "mixtral-8x7b-32768",
-  "gemma2-9b-it",
-  "openai/gpt-oss-120b",
-  "openai/gpt-oss-20b",
-  DEFAULT_MODEL,
-]);
+// Supported Sarvam AI models allowlist (legacy/unknown model names fall back to DEFAULT_MODEL)
+const ALLOWED_MODELS = new Set(["glm5.3", "glm5.3-flash", DEFAULT_MODEL]);
 
 /**
  * Validates and falls back to DEFAULT_MODEL if requested model is unsupported.
@@ -65,10 +77,47 @@ function validateTextInput(input, fieldName, maxChars = MAX_INPUT_CHARS) {
   return { valid: true, sanitized: trimmed };
 }
 
-// Initialize Groq client
-const groq = new Groq({
-  apiKey: process.env.GROQ_API_KEY,
-});
+/**
+ * Calls Sarvam AI's OpenAI-compatible Chat Completion V2 API.
+ */
+async function callSarvamChatCompletions(payload, signal) {
+  const response = await fetch(SARVAM_API_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "api-subscription-key": SARVAM_API_KEY,
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!response.ok) {
+    let errorDetail = `Sarvam AI API returned HTTP ${response.status}`;
+    try {
+      const errorText = await response.text();
+      if (errorText) {
+        try {
+          const parsed = JSON.parse(errorText);
+          const message =
+            parsed?.error?.message ||
+            parsed?.message ||
+            parsed?.detail ||
+            errorText;
+          errorDetail = `${errorDetail}: ${typeof message === "string" ? message : JSON.stringify(message)}`;
+        } catch {
+          errorDetail = `${errorDetail}: ${errorText.slice(0, 300)}`;
+        }
+      }
+    } catch {
+      // Preserve HTTP status error message if reading body fails
+    }
+    const err = new Error(errorDetail);
+    err.status = response.status;
+    throw err;
+  }
+
+  return response;
+}
 
 // Initialize Express app
 const app = express();
@@ -135,7 +184,7 @@ const apiRateLimiter = rateLimit({
 app.use("/api/", apiRateLimiter);
 
 /**
- * Helper function to interact with Groq API with streaming & client abort handling
+ * Helper function to interact with Sarvam AI API with streaming & client abort handling
  */
 const generateChatCompletion = async (
   req,
@@ -145,9 +194,10 @@ const generateChatCompletion = async (
   messagePrefix,
 ) => {
   const abortController = new AbortController();
+  let reader;
 
-  // Abort ongoing Groq stream if client disconnects
-  req.on("close", () => {
+  // Abort ongoing Sarvam AI stream if client disconnects before response finishes
+  res.on("close", () => {
     if (!res.writableEnded) {
       abortController.abort();
     }
@@ -156,20 +206,25 @@ const generateChatCompletion = async (
   try {
     const validatedModel = getValidatedModel(model);
 
-    const chatCompletion = await groq.chat.completions.create(
+    const sarvamResponse = await callSarvamChatCompletions(
       {
+        model: validatedModel,
         messages: [
           { role: "system", content: messagePrefix },
           { role: "user", content: userPrompt },
         ],
-        model: validatedModel,
+        reasoning_effort: DEFAULT_REASONING_EFFORT,
         temperature: 0.7,
         top_p: 0.9,
-        max_tokens: 2048,
+        max_tokens: DEFAULT_MAX_TOKENS,
         stream: true,
       },
-      { signal: abortController.signal },
+      abortController.signal,
     );
+
+    if (!sarvamResponse.body) {
+      throw new Error("Sarvam AI API response did not include a readable stream.");
+    }
 
     // Set headers for SSE (Server-Sent Events)
     res.setHeader("Content-Type", "text/event-stream");
@@ -179,13 +234,39 @@ const generateChatCompletion = async (
 
     res.flushHeaders();
 
-    for await (const part of chatCompletion) {
-      if (abortController.signal.aborted) {
-        break;
+    reader = sarvamResponse.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let emittedContent = false;
+    let streamDone = false;
+
+    const processLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line || line.startsWith(":") || !line.startsWith("data:")) {
+        return;
       }
 
-      const deltaContent = part?.choices?.[0]?.delta?.content;
+      const data = line.slice(5).trim();
+      if (!data) {
+        return;
+      }
+      if (data === "[DONE]") {
+        streamDone = true;
+        return;
+      }
+
+      let part;
+      try {
+        part = JSON.parse(data);
+      } catch (parseErr) {
+        console.warn("Skipping malformed SSE chunk from Sarvam AI:", parseErr.message);
+        return;
+      }
+
+      const choice = part?.choices?.[0];
+      const deltaContent = choice?.delta?.content;
       if (deltaContent) {
+        emittedContent = true;
         res.write(
           `data: ${JSON.stringify({
             content: deltaContent,
@@ -193,6 +274,40 @@ const generateChatCompletion = async (
         );
         if (typeof res.flush === "function") {
           res.flush();
+        }
+      }
+
+      if (choice?.finish_reason === "length" && !emittedContent) {
+        console.warn(
+          `Sarvam AI model ${validatedModel} hit max_tokens (${DEFAULT_MAX_TOKENS}) before emitting content (reasoning_effort=${DEFAULT_REASONING_EFFORT}).`,
+        );
+      }
+    };
+
+    while (!streamDone && !abortController.signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+
+      for (const line of lines) {
+        processLine(line);
+        if (streamDone || abortController.signal.aborted) {
+          break;
+        }
+      }
+    }
+
+    buffer += decoder.decode();
+    if (!streamDone && !abortController.signal.aborted && buffer.trim()) {
+      for (const line of buffer.split("\n")) {
+        processLine(line);
+        if (streamDone || abortController.signal.aborted) {
+          break;
         }
       }
     }
@@ -207,7 +322,7 @@ const generateChatCompletion = async (
       return;
     }
 
-    console.error("Error with Groq API:", error.message);
+    console.error("Error with Sarvam AI API:", error.message);
     if (!res.headersSent) {
       res.status(500).json({
         error: "Failed to generate content",
@@ -216,6 +331,17 @@ const generateChatCompletion = async (
     } else if (!res.writableEnded) {
       res.write('event: error\ndata: {"error": "API connection failed"}\n\n');
       res.end();
+    }
+  } finally {
+    if (reader) {
+      if (abortController.signal.aborted) {
+        reader.cancel().catch(() => {});
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader may already be released or closed
+      }
     }
   }
 };
@@ -279,21 +405,27 @@ app.get("/health", (req, res) => {
 // Optional deep readiness check (for initial connectivity tests)
 app.get("/health/readiness", async (req, res) => {
   try {
-    const testCompletion = await groq.chat.completions.create({
-      messages: [{ role: "system", content: "ping" }],
+    const response = await callSarvamChatCompletions({
       model: DEFAULT_MODEL,
-      max_tokens: 3,
+      messages: [
+        { role: "system", content: "Reply with ok." },
+        { role: "user", content: "ping" },
+      ],
+      reasoning_effort: "low",
+      max_tokens: 32,
+      stream: false,
     });
+    const testCompletion = await response.json();
 
     res.json({
       status: "ready",
-      groq_model: DEFAULT_MODEL,
+      sarvam_model: DEFAULT_MODEL,
       test_response: testCompletion?.choices?.[0]?.message?.content || "ok",
     });
   } catch (error) {
     res.status(503).json({
       status: "degraded",
-      error: "Groq API service unavailable",
+      error: "Sarvam AI API service unavailable",
       ...(IS_PROD ? {} : { details: error.message }),
     });
   }
@@ -320,7 +452,9 @@ const server = app.listen(PORT, () => {
   console.log(
     `Server running in ${IS_PROD ? "production" : "development"} mode on port ${PORT}`,
   );
-  console.log(`Default Groq model: ${DEFAULT_MODEL}`);
+  console.log(
+    `Default Sarvam model: ${DEFAULT_MODEL} (reasoning_effort: ${DEFAULT_REASONING_EFFORT}, max_tokens: ${DEFAULT_MAX_TOKENS})`,
+  );
 });
 
 // Graceful shutdown handling
