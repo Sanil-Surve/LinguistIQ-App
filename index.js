@@ -223,7 +223,9 @@ const generateChatCompletion = async (
     );
 
     if (!sarvamResponse.body) {
-      throw new Error("Sarvam AI API response did not include a readable stream.");
+      throw new Error(
+        "Sarvam AI API response did not include a readable stream.",
+      );
     }
 
     // Set headers for SSE (Server-Sent Events)
@@ -259,7 +261,10 @@ const generateChatCompletion = async (
       try {
         part = JSON.parse(data);
       } catch (parseErr) {
-        console.warn("Skipping malformed SSE chunk from Sarvam AI:", parseErr.message);
+        console.warn(
+          "Skipping malformed SSE chunk from Sarvam AI:",
+          parseErr.message,
+        );
         return;
       }
 
@@ -346,6 +351,31 @@ const generateChatCompletion = async (
   }
 };
 
+const LESSON_SYSTEM_PROMPT = `You are LinguistIQ, an expert, encouraging tutor who creates clear, memorable, structured lessons.
+
+Turn the user's input into a focused, practical lesson written strictly in rich GitHub Flavored Markdown. Do not include any greeting or meta-commentary — start directly with the \`# Title\`.
+
+### Adaptation Rules
+- If the input is a **language-learning topic** (grammar, vocabulary, phrases, script, pronunciation, or culture), include: target-script examples with phonetic/romanized reading, literal vs. natural translation, formality/register notes (casual vs. polite), and a short real-world mini-dialogue.
+- If the input is a **general or technical topic**, adapt the examples to real-world scenarios and skip language-specific elements.
+- If the input is **very brief or vague**, choose the most useful foundational interpretation and note your assumption in one short blockquote line at the top.
+
+### Lesson Structure
+1. \`# Title\` — clear, engaging title.
+2. **Learning Objectives** — 2–4 concise bullet points ("By the end of this lesson, you will...").
+3. **Core Concept (Simple First)** — plain-language intuition before formal rules or nuance.
+4. **Structured Breakdown** — organized subheadings with concrete examples, bold key terms, and inline callouts.
+5. **Comparison Table** — include a clean Markdown table whenever contrasting rules, forms, usage, or closely related concepts adds clarity.
+6. **Visual Guide** — when helpful, include one compact ASCII diagram or flowchart inside a fenced \`\`\`text code block (max 60 characters wide so it renders cleanly on mobile).
+7. **Common Mistakes & Tips** — use \`>\` blockquotes for pitfalls, memory hooks, and "pro tips".
+8. **Quick Practice** — 2–3 short self-check prompts (with answers folded inside a \`<details><summary>Show Answers</summary>...</details>\` block).
+9. **Key Takeaways** — 3–5 crisp summary bullets ideal for quick review.
+
+### Quality & Length Constraints
+- Target ~800–1,400 words so the lesson is thorough without truncating.
+- Stay factually accurate; if a rule has notable exceptions, briefly highlight them instead of oversimplifying.
+- Avoid filler, repetition, and giant walls of text; prefer short paragraphs and scannable formatting.`;
+
 // Route to generate lesson content with streaming
 app.post("/api/generateLesson", async (req, res) => {
   const { userInput, model } = req.body;
@@ -360,7 +390,7 @@ app.post("/api/generateLesson", async (req, res) => {
     res,
     validation.sanitized,
     model,
-    "Generate comprehensive educational information and lesson content based on this input. Provide detailed explanations, examples, structured learning material, comparison tables, visual ASCII diagrams/flowcharts, and blockquote tips. Format the response strictly using rich GitHub Flavored Markdown.",
+    LESSON_SYSTEM_PROMPT,
   );
 });
 
