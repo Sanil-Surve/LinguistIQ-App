@@ -368,7 +368,7 @@ Turn the user's input into a focused, practical lesson written strictly in rich 
 5. **Comparison Table** — include a clean Markdown table whenever contrasting rules, forms, usage, or closely related concepts adds clarity.
 6. **Visual Guide** — when helpful, include one compact ASCII diagram or flowchart inside a fenced \`\`\`text code block (max 60 characters wide so it renders cleanly on mobile).
 7. **Common Mistakes & Tips** — use \`>\` blockquotes for pitfalls, memory hooks, and "pro tips".
-8. **Quick Practice** — 2–3 short self-check prompts (with answers folded inside a \`<details><summary>Show Answers</summary>...</details>\` block).
+8. **Quick Practice** — 2–3 short self-check prompts followed by a clearly separated **Answers** bullet list (use pure Markdown only; do not use raw HTML tags such as \`<details>\` or \`<summary>\`).
 9. **Key Takeaways** — 3–5 crisp summary bullets ideal for quick review.
 
 ### Quality & Length Constraints
